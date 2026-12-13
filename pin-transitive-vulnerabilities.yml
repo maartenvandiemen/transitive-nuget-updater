@@ -1,0 +1,81 @@
+# Weekly run of pin-transitive-vulnerabilities.ps1 for every repository in this
+# Azure DevOps project: opens one pull request per repository, against its
+# default branch, that pins vulnerable transitive NuGet packages. Nothing is
+# auto-completed: every pull request is reviewed by hand.
+
+trigger: none
+pr: none
+
+parameters:
+  # Chosen when running the pipeline manually. Scheduled runs use the defaults.
+  - name: dryRun
+    displayName: Dry run
+    type: string
+    default: 'no'
+    values:
+      - 'yes'   # only log what would happen ("DRY-RUN: Would create PR"), debug logging
+      - 'no'    # real run: creates branches and PRs
+
+schedules:
+  - cron: '0 3 * * 0' # 03:00 UTC, Sunday
+    displayName: Weekly transitive vulnerability run
+    branches:
+      include:
+        - main
+    always: true # run even if this repo has no changes
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  # Follows the 'dryRun' parameter: 'debug' for a dry run (every command, its
+  # output and the full diff), 'info' for a real run.
+  - name: LOG_LEVEL
+    ${{ if eq(parameters.dryRun, 'no') }}:
+      value: info
+    ${{ else }}:
+      value: debug
+
+steps:
+  - checkout: self
+
+  # The newest SDK can restore every target framework, including net11.0, and
+  # brings the newest NuGet audit. It is used for every repository without a
+  # global.json. The script needs at least the .NET 10 SDK
+  # (`dotnet package update --vulnerable`).
+  - task: UseDotNet@2
+    displayName: Use .NET 11 SDK
+    inputs:
+      packageType: sdk
+      version: '11.x'
+
+  # For repositories whose global.json pins the .NET 10 SDK: a global.json
+  # never rolls forward to a new major version, so without this step restore
+  # fails there. Add a step like this for every other pinned SDK.
+  - task: UseDotNet@2
+    displayName: Use .NET 10 SDK (for global.json)
+    inputs:
+      packageType: sdk
+      version: '10.x'
+
+  # Lets `dotnet restore` read private Azure Artifacts feeds from each repo's
+  # nuget.config. Uses the pipeline's build service identity, which needs
+  # Reader access on those feeds.
+  - task: NuGetAuthenticate@1
+    displayName: Authenticate Azure Artifacts feeds
+
+  # pwsh and the Azure CLI (with the azure-devops extension) are preinstalled
+  # on ubuntu-latest. Scans the project this pipeline lives in and skips the
+  # repository of the pipeline itself. The template expression renders
+  # -DryRun:$True or -DryRun:$False.
+  - pwsh: >
+      ./pin-transitive-vulnerabilities.ps1
+      -Project '$(System.TeamProject)'
+      -ExcludeRepository '$(Build.Repository.Name)'
+      -DryRun:$${{ eq(parameters.dryRun, 'yes') }}
+      -LogLevel $(LOG_LEVEL)
+    displayName: 'Pin vulnerable transitive NuGet packages (dry run: ${{ parameters.dryRun }})'
+    env:
+      # Secret pipeline variable; secrets must be mapped explicitly.
+      # PAT scopes: Code (Read & Write), Pull Request Threads, Packaging (Read).
+      AZURE_DEVOPS_TOKEN: $(AZURE_DEVOPS_TOKEN)
