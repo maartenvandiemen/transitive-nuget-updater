@@ -16,6 +16,37 @@ parameters:
       - 'yes'   # only log what would happen ("DRY-RUN: Would create PR"), debug logging
       - 'no'    # real run: creates branches and PRs
 
+  # nuget.config that every project uses instead of the repositories' own,
+  # relative to the root of this repository. Empty: use the repositories' own.
+  - name: nuGetConfig
+    displayName: NuGet config (path in this repository, empty = repositories' own)
+    type: string
+    default: 'nuget.config'
+
+  # Only pin packages with an advisory of at least this severity.
+  - name: minimumSeverity
+    displayName: Minimum severity
+    type: string
+    default: high
+    values:
+      - low
+      - moderate
+      - high
+      - critical
+
+  # Repository names or wildcard patterns (*, ?), like trigger include/exclude
+  # lists. Exclude wins over include; this pipeline's own repository is always
+  # excluded. Edit the list when running manually, e.g. [Contoso.Web.*].
+  - name: includeRepositories
+    displayName: Include repositories (names or patterns)
+    type: object
+    default:
+      - '*'
+  - name: excludeRepositories
+    displayName: Exclude repositories (names or patterns)
+    type: object
+    default: []
+
 schedules:
   - cron: '0 3 * * 0' # 03:00 UTC, Sunday
     displayName: Weekly transitive vulnerability run
@@ -23,9 +54,6 @@ schedules:
       include:
         - main
     always: true # run even if this repo has no changes
-
-pool:
-  vmImage: ubuntu-latest
 
 variables:
   # Follows the 'dryRun' parameter: 'debug' for a dry run (every command, its
@@ -36,46 +64,57 @@ variables:
     ${{ else }}:
       value: debug
 
-steps:
-  - checkout: self
+jobs:
+  - job: Pin
+    displayName: Pin vulnerable transitive NuGet packages
+    # Microsoft-hosted agents allow more than 60 minutes only with a paid
+    # parallel job (private projects); the maximum is then 360.
+    timeoutInMinutes: 120
+    pool:
+      vmImage: ubuntu-latest
+    steps:
+    - checkout: self
 
-  # The newest SDK can restore every target framework, including net11.0, and
-  # brings the newest NuGet audit. It is used for every repository without a
-  # global.json. The script needs at least the .NET 10 SDK
-  # (`dotnet package update --vulnerable`).
-  - task: UseDotNet@2
-    displayName: Use .NET 11 SDK
-    inputs:
-      packageType: sdk
-      version: '11.x'
+    # The newest SDK can restore every target framework, including net11.0, and
+    # brings the newest NuGet audit. It is used for every repository without a
+    # global.json. The script needs at least the .NET 10 SDK
+    # (`dotnet package update --vulnerable`).
+    - task: UseDotNet@2
+      displayName: Use .NET 11 SDK
+      inputs:
+        packageType: sdk
+        version: '11.x'
 
-  # For repositories whose global.json pins the .NET 10 SDK: a global.json
-  # never rolls forward to a new major version, so without this step restore
-  # fails there. Add a step like this for every other pinned SDK.
-  - task: UseDotNet@2
-    displayName: Use .NET 10 SDK (for global.json)
-    inputs:
-      packageType: sdk
-      version: '10.x'
+    # For repositories whose global.json pins the .NET 10 SDK: a global.json
+    # never rolls forward to a new major version, so without this step restore
+    # fails there. Add a step like this for every other pinned SDK.
+    - task: UseDotNet@2
+      displayName: Use .NET 10 SDK (for global.json)
+      inputs:
+        packageType: sdk
+        version: '10.x'
 
-  # Lets `dotnet restore` read private Azure Artifacts feeds from each repo's
-  # nuget.config. Uses the pipeline's build service identity, which needs
-  # Reader access on those feeds.
-  - task: NuGetAuthenticate@1
-    displayName: Authenticate Azure Artifacts feeds
+    # Lets `dotnet restore` read private Azure Artifacts feeds from each repo's
+    # nuget.config. Uses the pipeline's build service identity, which needs
+    # Reader access on those feeds.
+    - task: NuGetAuthenticate@1
+      displayName: Authenticate Azure Artifacts feeds
 
-  # pwsh and the Azure CLI (with the azure-devops extension) are preinstalled
-  # on ubuntu-latest. Scans the project this pipeline lives in and skips the
-  # repository of the pipeline itself. The template expression renders
-  # -DryRun:$True or -DryRun:$False.
-  - pwsh: >
-      ./pin-transitive-vulnerabilities.ps1
-      -Project '$(System.TeamProject)'
-      -ExcludeRepository '$(Build.Repository.Name)'
-      -DryRun:$${{ eq(parameters.dryRun, 'yes') }}
-      -LogLevel $(LOG_LEVEL)
-    displayName: 'Pin vulnerable transitive NuGet packages (dry run: ${{ parameters.dryRun }})'
-    env:
-      # Secret pipeline variable; secrets must be mapped explicitly.
-      # PAT scopes: Code (Read & Write), Pull Request Threads, Packaging (Read).
-      AZURE_DEVOPS_TOKEN: $(AZURE_DEVOPS_TOKEN)
+    # pwsh and the Azure CLI (with the azure-devops extension) are preinstalled
+    # on ubuntu-latest. Scans the project this pipeline lives in and skips the
+    # repository of the pipeline itself. The template expression renders
+    # -DryRun:$True or -DryRun:$False.
+    - pwsh: >
+        ./pin-transitive-vulnerabilities.ps1
+        -Project '$(System.TeamProject)'
+        -IncludeRepository '${{ join(''',''', parameters.includeRepositories) }}'
+        -ExcludeRepository '$(Build.Repository.Name)','${{ join(''',''', parameters.excludeRepositories) }}'
+        -NuGetConfig '${{ parameters.nuGetConfig }}'
+        -DryRun:$${{ eq(parameters.dryRun, 'yes') }}
+        -LogLevel $(LOG_LEVEL)
+        -MinimumSeverity ${{ parameters.minimumSeverity }}
+      displayName: 'Pin vulnerable transitive NuGet packages (dry run: ${{ parameters.dryRun }}, severity: ${{ parameters.minimumSeverity }}+)'
+      env:
+        # Secret pipeline variable; secrets must be mapped explicitly.
+        # PAT scope: Code (Read & Write): clone, push and pull requests.
+        AZURE_DEVOPS_TOKEN: $(AZURE_DEVOPS_TOKEN)
